@@ -1,0 +1,11 @@
+{
+  "manifest": "train_data/ruslan.jsonl",
+  "output_dir": "runs/smoke",
+  "model": { "hidden_size": 8, "dilations": [1,2] },
+  "epochs": 2,
+  "steps_per_epoch": 2,
+  "validation_steps": 1,
+  "batch_size": 1,
+  "segment_samples": 2048,
+  "mel_start": 1
+}

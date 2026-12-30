@@ -1,0 +1,15 @@
+{
+  "manifest": "train_data/ruslan.jsonl",
+  "output_dir": "runs/vocoder",
+  "model": { "hidden_size": 64, "dilations": [1,2,4,8,1,2,4,8] },
+  "epochs": 100,
+  "steps_per_epoch": 1000,
+  "validation_steps": 8,
+  "batch_size": 4,
+  "segment_samples": 8192,
+  "mel_start": 1000,
+  "gan_start": null,
+  "learning_rate": 0.0003,
+  "gradient_clip": 1.0,
+  "seed": 42
+}
