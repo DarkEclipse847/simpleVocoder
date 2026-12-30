@@ -75,12 +75,26 @@ fn load_state(path: &Path) -> Result<State> {
 fn fingerprint(records: &[Recording]) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
+    let bar = progress(
+        records.len(),
+        "Hashing WAVs".into(),
+        "Checking dataset fingerprint...",
+    )?;
+    let interval = records.len().div_ceil(20);
     for record in records {
         digest.update(serde_json::to_vec(record)?);
         let mut content = Sha256::new();
         std::io::copy(&mut fs::File::open(&record.audio_filepath)?, &mut content)?;
         digest.update(content.finalize());
+        bar.inc(1);
+        if bar.is_hidden()
+            && (bar.position().is_multiple_of(interval as u64)
+                || bar.position() == records.len() as u64)
+        {
+            print_progress(&bar);
+        }
     }
+    bar.finish();
     Ok(format!("sha256-v1:{:x}", digest.finalize()))
 }
 
@@ -105,28 +119,45 @@ pub fn initialize(vars: &VarMap, seed: u64) -> Result<()> {
     }
     Ok(())
 }
-fn progress(steps: usize, label: String) -> Result<ProgressBar> {
+fn progress(steps: usize, label: String, initial: &'static str) -> Result<ProgressBar> {
     let bar = ProgressBar::new(steps as u64);
-    bar.set_style(ProgressStyle::with_template("{prefix} [{bar:25.cyan/blue}] {pos}/{len} elapsed={elapsed_precise} ETA={eta_precise} {msg}")?);
+    bar.set_style(ProgressStyle::with_template(
+        "{prefix} [{bar:25.cyan/blue}] {pos}/{len} {percent}% elapsed={elapsed_precise} ETA={eta_precise}\n{msg}",
+    )?);
     bar.set_prefix(label);
+    bar.set_message(initial);
     bar.enable_steady_tick(Duration::from_millis(250));
     Ok(bar)
 }
 fn log_step(bar: &ProgressBar, message: String) {
-    bar.set_message(message.clone());
+    bar.set_message(message);
     bar.inc(1);
     if bar.is_hidden() {
-        println!(
-            "{} {}/{} {message}",
-            bar.prefix(),
-            bar.position(),
-            bar.length().unwrap_or(0)
-        );
+        print_progress(bar);
     }
+}
+
+fn print_progress(bar: &ProgressBar) {
+    println!(
+        "{} {}/{} ({:.1}%) {:.2}/s elapsed={} ETA={} {}",
+        bar.prefix(),
+        bar.position(),
+        bar.length().unwrap_or(0),
+        100. * bar.position() as f64 / bar.length().unwrap_or(1) as f64,
+        bar.per_sec(),
+        indicatif::FormattedDuration(bar.elapsed()),
+        indicatif::FormattedDuration(bar.eta()),
+        bar.message().replace('\n', " | ")
+    );
 }
 
 pub fn training_loop(config: &TrainConfig, resume: Option<&Path>, device: &Device) -> Result<()> {
     config.validate()?;
+    let total_steps = config
+        .epochs
+        .checked_mul(config.steps_per_epoch)
+        .context("Total update count overflow")?;
+    println!("Reading manifest {}", config.manifest.display());
     let recordings = read_manifest(&config.manifest)?;
     let previous = resume.map(load_state).transpose()?;
     println!("Hashing manifest and WAV content for checkpoint provenance...");
@@ -188,14 +219,28 @@ pub fn training_loop(config: &TrainConfig, resume: Option<&Path>, device: &Devic
         validation.len(),
         config.steps_per_epoch
     );
+    let initial_step = optimizer.step;
+    println!(
+        "Updates: {initial_step}/{total_steps} | batch={} segment={} samples | hidden={} blocks={} | mel starts at {} | GAN starts at {} | output={}",
+        config.batch_size,
+        config.segment_samples,
+        config.model.hidden_size,
+        config.model.dilations.len(),
+        config.mel_start,
+        config
+            .gan_start
+            .map_or_else(|| "disabled".into(), |step| step.to_string()),
+        config.output_dir.display()
+    );
+    let session = Instant::now();
     for epoch in first..config.epochs {
         let started = Instant::now();
+        let mut loss_sum = 0.;
         let mut rng = StdRng::seed_from_u64(config.seed.wrapping_add(epoch as u64));
-        let bar = progress(
-            config.steps_per_epoch,
-            format!("Epoch {}/{}", epoch + 1, config.epochs),
-        )?;
-        for _ in 0..config.steps_per_epoch {
+        let label = format!("Epoch {}/{}", epoch + 1, config.epochs);
+        println!("{label}: {} training batches", config.steps_per_epoch);
+        let bar = progress(config.steps_per_epoch, label, "Loading first batch...")?;
+        for index in 1..=config.steps_per_epoch {
             let (fake, real) = load_batch(&train, config, &mut rng, device, &model)?;
             let stage = phase(config, optimizer.step);
             let (mut loss, mut metrics) = reconstruction(&fake, &real, stage != "stft")?;
@@ -219,19 +264,39 @@ pub fn training_loop(config: &TrainConfig, resume: Option<&Path>, device: &Devic
                 .mean_all()?
                 .to_scalar::<f32>()?;
             let norm = optimizer.backward_step(&loss)?;
+            let current = loss.to_scalar::<f32>()? as f64;
+            loss_sum += current;
+            let step = optimizer.step;
+            let remaining = session.elapsed().as_secs_f64() * (total_steps - step) as f64
+                / (step - initial_step) as f64;
+            let eta = indicatif::FormattedDuration(Duration::from_secs_f64(remaining));
             log_step(
                 &bar,
-                format!("{stage} {metrics} grad={norm:.3} peak={peak:.3} clipped={clipping:.5}"),
+                format!(
+                    "step={step}/{total_steps} ({:.1}%) overall_ETA={eta} phase={stage} lr={} loss={current:.5} mean={:.5} {metrics} gradient={norm:.3} peak={peak:.3} clipped={:.3}%",
+                    100. * step as f64 / total_steps as f64,
+                    config.learning_rate,
+                    loss_sum / index as f64,
+                    clipping * 100.
+                ),
             );
         }
         bar.finish();
+        let train_loss = loss_sum / config.steps_per_epoch as f64;
+        let updates_per_second = config.steps_per_epoch as f64 / started.elapsed().as_secs_f64();
         let mut rng = StdRng::seed_from_u64(config.seed.wrapping_add(1_000_000));
         let mut total = 0.;
-        let bar = progress(config.validation_steps, "Validation".into())?;
+        println!("Epoch {}: validating...", epoch + 1);
+        let bar = progress(
+            config.validation_steps,
+            "Validation".into(),
+            "Loading first batch...",
+        )?;
         let mut preview = None;
         for index in 0..config.validation_steps {
             let (fake, real) = load_batch(&validation, config, &mut rng, device, &model)?;
-            total += reconstruction(&fake, &real, true)?.0.to_scalar::<f32>()? as f64;
+            let (loss, metrics) = reconstruction(&fake, &real, true)?;
+            total += loss.to_scalar::<f32>()? as f64;
             if index == 0 && (epoch + 1).is_multiple_of(config.sample_interval) {
                 preview = Some((
                     fake.get(0)?.to_vec1::<f32>()?,
@@ -240,7 +305,10 @@ pub fn training_loop(config: &TrainConfig, resume: Option<&Path>, device: &Devic
             }
             log_step(
                 &bar,
-                format!("reconstruction={:.4}", total / (bar.position() + 1) as f64),
+                format!(
+                    "mean reconstruction={:.4} | {metrics}",
+                    total / (index + 1) as f64
+                ),
             );
         }
         bar.finish();
@@ -281,14 +349,18 @@ pub fn training_loop(config: &TrainConfig, resume: Option<&Path>, device: &Devic
         )?;
         fs::write(
             temporary.join("metrics.json"),
-            serde_json::to_string_pretty(
-                &serde_json::json!({"validation_score":score,"epoch_seconds":started.elapsed().as_secs_f64()}),
-            )?,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "train_loss": train_loss,
+                "updates_per_second": updates_per_second,
+                "step": optimizer.step,
+                "validation_score": score,
+                "epoch_seconds": started.elapsed().as_secs_f64()
+            }))?,
         )?;
         load_state(&temporary)?;
         fs::rename(&temporary, &target)?;
         println!(
-            "Saved {} | validation reconstruction={score:.4}, elapsed={:.1}s",
+            "Saved {} | train loss={train_loss:.4} | validation reconstruction={score:.4} | {updates_per_second:.2} updates/s | elapsed={:.1}s",
             target.display(),
             started.elapsed().as_secs_f64()
         );
